@@ -1,0 +1,23 @@
+apply plugin: 'com.android.application'
+
+
+android {
+    namespace = 'com.personal.zhiwo.mobile'
+    compileSdk = rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId 'com.personal.zhiwo.mobile.offline'
+        resValue 'string', 'app_name', '知我离线版'
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 5
+        versionName '0.1.4-offline'
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.1'
+    implementation project(':capacitor-android')
+    implementation project(':capacitor-cordova-android-plugins')
+}
+
+apply from: 'capacitor.build.gradle'

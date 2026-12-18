@@ -1,0 +1,12 @@
+{
+  "appId": "com.personal.zhiwo.mobile.offline",
+  "appName": "知我工单",
+  "webDir": "www",
+  "loggingBehavior": "none",
+  "plugins": {
+    "SystemBars": { "style": "DARK", "initialViewportFitValueHint": "cover" }
+  },
+  "android": {
+    "backgroundColor": "#081321"
+  }
+}

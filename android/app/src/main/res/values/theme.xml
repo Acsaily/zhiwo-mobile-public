@@ -1,0 +1,10 @@
+<resources>
+    <color name="ocean">#081321</color>
+    <style name="ZhiwoTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/ocean</item>
+        <item name="android:statusBarColor">@color/ocean</item>
+        <item name="android:navigationBarColor">@color/ocean</item>
+    </style>
+    <item name="ic_launcher" type="mipmap">@mipmap/legacy_icon</item>
+    <item name="ic_launcher_round" type="mipmap">@mipmap/legacy_icon</item>
+</resources>

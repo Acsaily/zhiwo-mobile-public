@@ -1,0 +1,20 @@
+{
+  "name": "zhiwo-mobile",
+  "private": true,
+  "version": "0.1.4",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.5.3",
+    "@capacitor/core": "8.5.3"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.5.3"
+  },
+  "scripts": {
+    "android:sync": "node tools/prepare-web.mjs && cap sync android",
+    "test": "node --test tests/mobile-mvp.mjs"
+  }
+}
