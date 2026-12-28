@@ -16,8 +16,11 @@ import { startVoice } from '../src/voice.js'
 import { deltaSince, exportSnapshot, importSnapshot, mergeSnapshots, validateSnapshot } from '../src/domain/snapshot.js'
 import { sampleBoard, simulateMerge } from '../src/domain/demo.js'
 import { calendarPage, statsPage } from '../src/reports.js'
-import { lineSheet, removalSheet, scheduleSheet, taskRow, taskSheet } from '../src/ui.js'
-import { demoAllowed, initialBoard } from '../src/startup.js'
+import { lineSheet, overdueBar, removalSheet, scheduleSheet, taskRow, taskSheet } from '../src/ui.js'
+import { exportBackup, importBackup, readFixedIds, writeLocal } from '../src/domain/backup.js'
+import { blankNotes, convertMessages, deleteNotes, latestMemos, messagesInOrder, saveMemo, selectedText, sendMessage } from '../src/domain/notes.js'
+import { bubble, copyText, createNotesPage, memoCard, memoInfo } from '../src/notes.js'
+import { demoAllowed, initialBoard, initialState } from '../src/startup.js'
 
 const now = Date.UTC(2026, 0, 1)
 const empty = { directions: [], mainlines: [], tasks: [], valueTiers: [] }
@@ -720,6 +723,313 @@ test('周月全部双轨统计与日历共享周期打卡、推进和按价值�
   assert.equal(weekly.lines[0].pushes, 1)
 })
 
+test('今天仅折叠未完成的非周期逾期工单，按原日排序，收起与空状态不展示操作', () => {
+  const today = localDate(now)
+  const yesterday = shift(today, -1)
+  let board = initial
+  for (const id of ['late', 'fixed', 'closed', 'removed', 'repeat', 'paused']) {
+    board = addTask(board, {
+      title: `<${id}>`, scheduledDate: id === 'fixed' ? shift(today, -2) : yesterday,
+      recurrence: ['repeat', 'paused'].includes(id) ? { kind: 'daily' } : null
+    }, now, id)
+  }
+  board = archiveTask(deleteTask(toggleTask(board, 'closed', now), 'removed', now), 'paused', now)
+  board = addTask(board, { title: '待排', bucket: 'backlog' }, now, 'waiting')
+  const view = boardView(board, today, new Set(['fixed']))
+  assert.deepEqual(view.overdue.map(row => row.id), ['fixed', 'late'])
+  assert.deepEqual(workOrders(view, 'today').map(row => row.id).sort(), ['first', 'repeat'])
+  assert.deepEqual(workOrders(view, 'backlog').map(row => row.id), ['waiting'])
+  assert.equal(overdueBar([]), '')
+  const closed = overdueBar(view.overdue)
+  assert.match(closed, /aria-expanded="false".*逾期未处理 \(2\)/)
+  assert.doesNotMatch(closed, /<article>|记回原日/)
+  const expanded = overdueBar(view.overdue, true)
+  assert.match(expanded, /aria-expanded="true".*固定日期.*&lt;fixed&gt;.*已按时完成·记回原日.*改期.*取消.*弹性工单.*顺延到今天.*退回待排.*放弃/s)
+  assert.equal(overdueBar(view.overdue, false), closed)
+})
+
+test('弹性工单可顺延、退回待排或放弃，固定事件取消同样可在三秒内恢复', () => {
+  const today = localDate(now)
+  const board = addTask(base, { title: '逾期', scheduledDate: shift(today, -1) }, now, 'late')
+  for (const [bucket, day] of [['today', today], ['backlog', null]]) {
+    const next = editTask(board, 'late', { bucket }, now)
+    assert.deepEqual([next.tasks[0].scheduledDate, next.tasks[0].bucket], [day, bucket])
+    assert.equal(boardView(next, today).overdue.length, 0)
+  }
+  const removed = deleteTask(board, 'late', now)
+  const version = removed.tasks[0].updatedAt
+  const restored = undoDelete(removed, 'tasks', 'late', version, now, now + 2999)
+  for (const ids of [new Set(), new Set(['late'])]) {
+    assert.equal(boardView(removed, today, ids).overdue.length, 0)
+    assert.equal(boardView(restored, today, ids).overdue[0].fixed, ids.has('late'))
+  }
+  assert.throws(() => undoDelete(removed, 'tasks', 'late', version, now, now + 3000))
+})
+
+test('固定日期必须有排期，编辑和快捷改期保留类型，推进不会退回待排', () => {
+  const today = localDate(now)
+  const ids = new Set(['first'])
+  const view = boardView(initial, today, ids)
+  const row = view.tasks[0]
+  assert.match(taskSheet(view, inboxId), /name="type" value="flexible" checked/)
+  assert.match(taskSheet(view, inboxId, row, row), /name="type" value="fixed" checked/)
+  assert.match(taskRow(row, today), /固定日期/)
+  assert.doesNotMatch(scheduleSheet(row, view), /data-when=""/)
+  assert.throws(() => addTask(base, { title: '无日期', fixed: true, bucket: 'backlog' }, now), /具体日期/)
+  assert.throws(() => editTask(initial, 'first', { fixed: true, scheduledDate: null }, now), /具体日期/)
+  const pushed = incrementTask(initial, 'first', now, 'log', true)
+  assert.equal(pushed.tasks[0].scheduledDate, today)
+  const tomorrow = shift(today, 1)
+  const moved = editTask(pushed, 'first', { fixed: true, scheduledDate: tomorrow }, now)
+  assert.equal(workOrders(boardView(moved, today, ids), 'tomorrow')[0].fixed, true)
+  assert.equal(Object.hasOwn(validateSnapshot(moved).tasks[0], 'fixed'), false)
+})
+
+test('固定事件跨日补记归原日，doneAt 不早于建单，本机校验、合并、撤销与取消完成均正确', () => {
+  const today = localDate(now)
+  const original = shift(`${today.slice(0, 7)}-01`, -1)
+  const board = addTask(base, { title: '历史事件', scheduledDate: original, fixed: true }, now, 'event')
+  const ids = new Set(['event'])
+  const view = boardView(board, today, ids)
+  assert.equal(workOrders(view, 'today').length, 0)
+  assert.equal(workOrders(boardView(board, original, ids), 'today')[0].fixed, true)
+  const next = toggleTask(board, 'event', now + 1, true)
+  const merged = validateSnapshot(mergeSnapshots(board, next))
+  const [task] = merged.tasks
+  assert.equal(task.doneAt, iso(1))
+  assert.deepEqual(task.completions, [{ id: task.completions[0].id, date: original, updatedAt: iso(1), deletedAt: null }])
+  const result = boardView(merged, today, ids)
+  const days = calendarDays(result, [original, today])
+  assert.equal(days.get(original)[0].completed, true)
+  assert.equal(days.get(today).length, 0)
+  assert.equal(statistics(result, 'month', original).done, 1)
+  assert.equal(statistics(result, 'month', today).done, 0)
+  for (const reverted of [undoToggle(merged, view.overdue[0], task.updatedAt, now, now + 2, task), toggleTask(merged, 'event', now + 2)]) {
+    const undone = mergeSnapshots(reverted, merged)
+    assert.equal(boardView(undone, today, ids).overdue.length, 1)
+    assert.ok(undone.tasks[0].completions[0].deletedAt)
+    assert.equal(statistics(boardView(undone, today), 'all', today).done, 0)
+  }
+})
+
+test('补记后取消、撤销再取消，原日统计不残留完成记录', () => {
+  const today = localDate(now)
+  const original = shift(today, -2)
+  const ids = new Set(['event'])
+  const board = addTask(base, { title: '原日事件', scheduledDate: original, fixed: true }, now, 'event')
+  const done = toggleTask(board, 'event', now + 1, true)
+  const cleared = toggleTask(done, 'event', now + 2, true)
+  const restored = undoToggle(cleared, done.tasks[0], iso(2), now + 2, now + 3, cleared.tasks[0])
+  const saved = importBackup(empty, exportBackup(restored, ids, blankNotes()))
+  assert.equal(saved.board.tasks[0].doneAt, iso(1))
+  assert.ok(calendarDays(boardView(saved.board, today, ids), [original]).get(original)[0].completed)
+  const reopened = toggleTask(saved.board, 'event', now + 4, true)
+  const view = boardView(mergeSnapshots(reopened, saved.board), today, saved.fixedIds)
+  assert.equal(view.overdue[0].fixed, true)
+  assert.equal(statistics(view, 'all', today).done, 0)
+})
+
+test('速记发送、多选按时间合并，保留原气泡并标记，正文和标题安全转义', () => {
+  assert.throws(() => sendMessage(blankNotes(), '  '))
+  let notes = sendMessage(blankNotes(), ' 第二条 ', now + 2, 'later')
+  notes = sendMessage(notes, '<第一条>', now, 'earlier')
+  notes = sendMessage(notes, '未选择', now + 1, 'other')
+  const ids = new Set(['later', 'earlier'])
+  assert.equal(selectedText(notes, ids), '<第一条>\n第二条')
+  const next = convertMessages(notes, ids, now + 3)
+  const [memo] = latestMemos(next)
+  assert.equal(memo.title, '')
+  assert.equal(memo.text, selectedText(notes, ids))
+  assert.equal(next.messages.length, 3)
+  assert.deepEqual(messagesInOrder(next).map(row => [row.text, row.converted]), [['<第一条>', true], ['未选择', false], ['第二条', true]])
+  assert.match(bubble(next.messages[1], ids), /aria-pressed="true".*已转便签.*&lt;第一条&gt;/s)
+  assert.doesNotMatch(memoCard({ ...memo, title: '<script>' }), /<script>|<第一条>/)
+  assert.throws(() => convertMessages(notes, new Set()))
+})
+
+test('便签可无标题创建、编辑后置顶，批量删速记与删便签均可限时撤销且保留后续新内容', () => {
+  let notes = sendMessage(sendMessage(blankNotes(), '一', now, 'one'), '二', now + 1, 'two')
+  notes = saveMemo(notes, '', '正文', null, now)
+  const first = notes.memos[0]
+  notes = saveMemo(notes, '标题', '另一条', null, now + 1)
+  assert.equal(latestMemos(notes)[0].title, '标题')
+  notes = saveMemo(notes, '新标题', '修改正文', first, now + 2)
+  assert.equal(latestMemos(notes)[0].text, '修改正文')
+  const card = memoCard(latestMemos(notes)[0])
+  assert.match(card, /data-open-memo=.*<time .*data-copy-memo=.*一键复制.*新标题.*修改正文/s)
+  assert.doesNotMatch(card, /data-edit-memo|编辑/)
+  assert.throws(() => saveMemo(notes, '', '旧版本', first))
+  assert.throws(() => saveMemo(notes, '', '  '))
+  for (const [key, ids, visible] of [['messages', ['one', 'two'], messagesInOrder], ['memos', [first.id], latestMemos]]) {
+    const { next, undo } = deleteNotes(notes, key, new Set(ids), now + 3)
+    assert.equal(visible(next).length, 2 - ids.length)
+    const restored = undo(sendMessage(next, '新增', now + 4, 'third'), now + 3002)
+    assert.equal(messagesInOrder(restored).length, 3)
+    assert.equal(latestMemos(restored).length, 2)
+    assert.throws(() => undo(next, now + 3003), /超时/)
+  }
+})
+
+test('便签可只填标题，续写沿用同一条记录，字数忽略空白且不拆分非 BMP 字符', () => {
+  const notes = saveMemo(blankNotes(), '  灵感  ', '', null, now)
+  const restored = importBackup(empty, exportBackup(initial, new Set(), notes)).notes
+  assert.deepEqual(restored, notes)
+  const draft = saveMemo(restored, '', '第一行\n  第二行🌱', restored.memos[0], now + 1)
+  assert.equal(draft.memos.length, 1)
+  assert.equal(draft.memos[0].id, notes.memos[0].id)
+  assert.match(memoInfo(iso(1), draft.memos[0].text), / · 7 字$/)
+  assert.throws(() => saveMemo(notes, '  ', '\n', notes.memos[0]))
+  assert.throws(() => sendMessage(blankNotes(), ' '))
+})
+
+function notesHost() {
+  const nodes = new Map()
+  function querySelector(key) {
+    if (!nodes.has(key)) nodes.set(key, { querySelector, querySelectorAll: () => [], focus() {}, setSelectionRange() {} })
+    return nodes.get(key)
+  }
+  querySelector('#memo-editor').hidden = true
+  return Object.assign(new EventTarget(), { querySelector, defaultView: new EventTarget() })
+}
+
+test('便签柜卡片直接删除指定便签，不打开正文，3 秒内可撤销', context => {
+  context.mock.timers.enable({ apis: ['Date'], now })
+  const host = notesHost()
+  let notes = saveMemo(blankNotes(), '标题', '待删除', null, now - 2)
+  const target = notes.memos[0]
+  notes = saveMemo(notes, '', '保留', null, now - 1)
+  let undo
+  const page = createNotesPage({
+    host, read: () => notes, write(next) { notes = next },
+    notify(message, action) {
+      assert.equal(message, '已删除便签')
+      undo = action
+    }
+  })
+  page.click({ notesTab: 'memos' })
+  const list = host.querySelector('#note-list')
+  const buttons = [...list.innerHTML.matchAll(/data-delete-memo="([^"]+)">.*?删除<\/button>/gs)]
+  assert.deepEqual(buttons.map(match => match[1]), latestMemos(notes).map(row => row.id))
+  page.click({ deleteMemo: buttons[1][1] })
+  assert.ok(host.querySelector('#memo-editor').hidden)
+  assert.doesNotMatch(list.innerHTML, /待删除/)
+  assert.deepEqual(latestMemos(notes).map(row => row.text), ['保留'])
+  context.mock.timers.tick(2999)
+  undo()
+  assert.equal(latestMemos(notes)[0].id, target.id)
+  assert.match(list.innerHTML, /标题.*待删除/s)
+  page.click({ deleteMemo: target.id })
+  context.mock.timers.tick(3000)
+  assert.throws(undo, /超时/)
+})
+
+test('全屏便签跳过空白及组词，连续输入合并保存，返回和删除前保存最后一笔', context => {
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now })
+  const host = notesHost()
+  const { querySelector } = host
+  const editor = querySelector('#memo-editor')
+  const body = querySelector('#memo-body')
+  let notes = blankNotes()
+  let undo
+  let writes = 0
+  const page = createNotesPage({
+    host, read: () => notes, attempt: action => action(),
+    write(next) { notes = next; writes++ },
+    notify(message, action) { undo = action }
+  })
+  page.click({ notesTab: 'memos' })
+  page.click({ newMemo: '' })
+  page.click({ memoBack: '' })
+  assert.equal(writes, 0)
+  page.click({ newMemo: '' })
+  body.value = '初稿'
+  editor.oninput({ isComposing: true })
+  context.mock.timers.tick(500)
+  editor.oncompositionend({})
+  context.mock.timers.tick(399)
+  querySelector('#memo-title').value = '标题'
+  editor.oninput({})
+  context.mock.timers.tick(399)
+  assert.equal(writes, 0)
+  context.mock.timers.tick(1)
+  assert.equal(writes, 1)
+  assert.equal(notes.memos[0].title, '标题')
+  body.value = '返回前修改'
+  editor.oninput({})
+  page.click({ memoBack: '' })
+  context.mock.timers.tick(500)
+  assert.equal(writes, 2)
+  page.click({ openMemo: notes.memos[0].id })
+  assert.equal(body.value, '返回前修改')
+  body.value = '切到后台'
+  editor.oninput({})
+  host.defaultView.dispatchEvent(new Event('pagehide'))
+  assert.equal(notes.memos[0].text, '切到后台')
+  body.value = '删除前修改'
+  editor.oninput({})
+  page.click({ deleteMemo: '' })
+  assert.ok(editor.hidden)
+  context.mock.timers.tick(2999)
+  assert.equal(latestMemos(notes).length, 0)
+  undo()
+  assert.deepEqual(latestMemos(notes).map(row => row.text), ['删除前修改'])
+})
+
+test('复制优先系统剪贴板，拒绝或缺失时降级并清理临时文本框，失败不误报', async () => {
+  const calls = []
+  const host = {
+    body: { append(field) { calls.push(field.value) } },
+    createElement: () => ({ style: {}, select() { calls.push('select') }, remove() { calls.push('remove') } }),
+    execCommand(command) { calls.push(command); return true }
+  }
+  assert.equal(await copyText('正文', { writeText: async text => calls.push(text) }, host), true)
+  assert.deepEqual(calls, ['正文'])
+  assert.equal(await copyText('一\n二', { writeText: async () => { throw new Error() } }, host), true)
+  assert.deepEqual(calls.slice(1), ['一\n二', 'select', 'copy', 'remove'])
+  host.execCommand = () => false
+  assert.equal(await copyText('正文', null, host), false)
+  assert.equal(calls.at(-1), 'remove')
+})
+
+test('本机备份往返可增量合并，旧包不清空本地标记和便签', () => {
+  const ids = new Set(['first'])
+  const notes = convertMessages(sendMessage(blankNotes(), '本地速记', now, 'one'), new Set(['one']), now + 1)
+  const text = exportBackup(initial, ids, notes)
+  const restored = importBackup(empty, text)
+  assert.deepEqual(restored.fixedIds, ids)
+  assert.deepEqual(restored.notes, notes)
+  assert.deepEqual(importBackup(restored.board, text, ids, notes), restored)
+  const old = exportSnapshot(initial)
+  assert.deepEqual(importBackup(empty, old).notes, blankNotes())
+  assert.deepEqual(importBackup(restored.board, old, ids, notes), restored)
+  assert.throws(() => importBackup(empty, text.replace('"converted": true', '"converted": 1')))
+  assert.throws(() => readFixedIds({ fixedIds: ['<bad>'] }))
+  assert.throws(() => validateSnapshot(JSON.parse(text)))
+  const changed = editTask(initial, 'first', { title: '导入后的工单' }, now + 2)
+  const updated = importBackup(restored.board, exportSnapshot(changed), restored.fixedIds, restored.notes)
+  assert.equal(boardView(updated.board, localDate(now), updated.fixedIds).tasks[0].fixed, true)
+  assert.equal(updated.board.tasks[0].title, '导入后的工单')
+  assert.deepEqual(updated.notes, notes)
+})
+
+test('旧备份不会复活已删除的便签，写入空间不足时回滚多键存储', () => {
+  const notes = saveMemo(blankNotes(), '', '样例正文', null, now)
+  const { next } = deleteNotes(notes, 'memos', new Set([notes.memos[0].id]), now + 1)
+  const restored = importBackup(initial, exportBackup(initial, new Set(), notes), new Set(), next)
+  assert.equal(latestMemos(restored.notes).length, 0)
+  const values = new Map([['meta', '原值']])
+  const storage = {
+    getItem: key => values.get(key) ?? null,
+    removeItem: key => values.delete(key),
+    setItem(key, value) {
+      if (key === 'board') throw new Error('空间不足')
+      values.set(key, value)
+    }
+  }
+  assert.throws(() => writeLocal(storage, [['meta', '新值'], ['notes', '新值'], ['board', '新值']]))
+  assert.deepEqual([...values], [['meta', '原值']])
+})
+
 const patterns = {
   email: /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/i,
   phone: /(?<!\d)(?:\+?86[- ]?)?1[3-9]\d(?:[- ]?\d{4}){2}(?!\d)/,
@@ -744,8 +1054,12 @@ test('默认与原生空库启动为纯净空白账本，仅非原生 ?demo=1 �
   assert.equal(demoAllowed(true, '?demo=1'), false)
   assert.equal(demoAllowed(false, '?demo=0'), false)
   assert.equal(demoAllowed(false, ''), false)
+  for (const [nativeMode, search] of [[false, ''], [true, ''], [true, '?demo=1']]) {
+    const state = initialState({ native: nativeMode, demo: demoAllowed(nativeMode, search), now })
+    assert.deepEqual(state, { board: blankBoard(), fixedIds: new Set(), notes: blankNotes() })
+  }
   const preview = initialBoard({ native: false, demo: true, now })
-  assert.equal(preview.tasks.length, 12)
+  assert.equal(preview.tasks.length, 15)
   assert.deepEqual(preview.directions.map(row => row.id), ['craft', 'life'])
   assert.deepEqual(preview.valueTiers.map(row => row.id), ['high', 'growth', 'daily', 'leisure'])
   const saved = JSON.stringify(preview)
@@ -753,6 +1067,60 @@ test('默认与原生空库启动为纯净空白账本，仅非原生 ?demo=1 �
   assert.deepEqual(restored.tasks.map(row => row.id).sort(), preview.tasks.map(row => row.id).sort())
   assert.deepEqual(restored.directions.map(row => row.id).sort(), preview.directions.map(row => row.id).sort())
   assert.equal(JSON.stringify(restored).includes('sample-'), true)
+})
+
+test('网页演示首屏有两条不同类型的逾期和今日固定事件，三条速记中两条已转便签，样例不含个人信息', () => {
+  const { board, fixedIds, notes } = initialState({ native: false, demo: true, now })
+  const today = localDate(now)
+  const view = boardView(board, today, fixedIds)
+  assert.deepEqual(view.overdue.map(row => [row.scheduledDate, row.fixed]), [[shift(today, -2), false], [shift(today, -1), true]])
+  assert.match(overdueBar(view.overdue), /aria-expanded="false".*逾期未处理 \(2\)/)
+  const [first] = workOrders(view, 'today')
+  assert.equal(first.scheduledDate, today)
+  assert.deepEqual(fixedIds, new Set([first.id, view.overdue[1].id]))
+  assert.match(taskRow(first, today), /固定日期/)
+  assert.deepEqual(messagesInOrder(notes).map(row => row.converted), [true, true, false])
+  assert.deepEqual(latestMemos(notes).map(row => row.text), messagesInOrder(notes).slice(0, 2).reverse().map(row => row.text))
+  const json = exportBackup(board, fixedIds, notes)
+  for (const [type, pattern] of Object.entries(patterns)) assert.ok(!pattern.test(json), type)
+})
+
+test('网页演示重载不重置已有标记、不复活删除内容，部分存档也不补种样例', () => {
+  const options = { native: false, demo: true, now }
+  const { board, notes } = initialState(options)
+  const { next } = deleteNotes(notes, 'memos', new Set([notes.memos[0].id]), now + 1)
+  const savedNotes = JSON.stringify(next)
+  const stored = JSON.stringify(board)
+  const restored = initialState({ ...options, stored, meta: '{"fixedIds":[]}', savedNotes, now: now + 86400000 })
+  assert.deepEqual(restored.fixedIds, new Set())
+  assert.deepEqual(restored.notes, next)
+  assert.equal(latestMemos(restored.notes).length, 1)
+  assert.deepEqual(initialState({ ...options, stored }).notes, blankNotes())
+  assert.deepEqual(initialState({ ...options, savedNotes }), { board: blankBoard(), notes: next, fixedIds: new Set() })
+  assert.throws(() => initialState({ ...options, savedNotes: '损坏' }))
+})
+
+test('离线版仅申请录音权限，页面禁止连接，缓存清单覆盖全部本地前端模块', async () => {
+  const root = new URL('../', import.meta.url)
+  const read = path => readFile(new URL(path, root), 'utf8')
+  const manifest = await read('android/app/src/main/AndroidManifest.xml')
+  const permissions = [...manifest.matchAll(/<uses-permission[^>]*android:name="([^"]+)"/g)]
+  assert.deepEqual(permissions.map(match => match[1]), ['android.permission.RECORD_AUDIO'])
+  assert.match(manifest, /android:usesCleartextTraffic="false"/)
+  const html = await read('index.html')
+  assert.match(html, /Content-Security-Policy[^>]*connect-src 'none'/)
+  assert.deepEqual([...html.matchAll(/data-page="(\w+)"/g)].map(match => match[1]), ['today', 'lines', 'calendar', 'stats', 'notes'])
+  const files = await readdir(new URL('src/', root), { recursive: true, withFileTypes: true })
+  const assets = ['./index.html']
+  for (const entry of files.filter(entry => entry.isFile())) {
+    const path = './' + relative(fileURLToPath(root), join(entry.parentPath, entry.name)).replaceAll('\\', '/')
+    assets.push(path)
+    assert.doesNotMatch(await read(path), /(?:https?|wss?):\/\/|\b(?:fetch|XMLHttpRequest|WebSocket|sendBeacon)\s*\(/i, path)
+  }
+  const worker = await read('sw.js')
+  assert.doesNotMatch(html + worker, /(?:https?|wss?):\/\//i)
+  assert.deepEqual([...worker.matchAll(/'(\.\/[^']+)'/g)].map(match => match[1]).sort(), assets.sort())
+  assert.ok(worker.includes(JSON.parse(await read('package.json')).version))
 })
 
 test('全仓 0 PII 扫描，含未跟踪文件、路径及 PNG 元数据检查', async context => {

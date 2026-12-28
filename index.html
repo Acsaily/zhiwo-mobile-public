@@ -49,6 +49,22 @@
       <section id="lines" hidden aria-label="主线清单"></section>
       <section id="calendar" hidden aria-label="日历"></section>
       <section id="stats" hidden aria-label="统计"></section>
+      <section id="notes" hidden aria-label="便签">
+        <div class="segments" role="group" aria-label="便签视图">
+          <button data-notes-tab="messages">速记流</button>
+          <button data-notes-tab="memos">便签柜 (0)</button>
+        </div>
+        <div id="note-list"></div>
+        <div id="composer">
+          <textarea rows="1" aria-label="速记内容" placeholder="给自己发条消息…"></textarea>
+          <button class="primary" data-send>发送</button>
+        </div>
+        <div id="selection" hidden>
+          <button class="primary" data-convert>转为便签</button>
+          <button data-copy-selected>直接复制选中</button>
+          <button class="danger" data-delete-selected>删除选中</button>
+        </div>
+      </section>
     </main>
     <footer>
       <button class="primary" id="create"></button>
@@ -57,8 +73,19 @@
         <button data-page="lines"><b data-icon="layers"></b>主线</button>
         <button data-page="calendar"><b data-icon="calendar"></b>日历</button>
         <button data-page="stats"><b data-icon="chart"></b>统计</button>
+        <button data-page="notes"><b data-icon="notes"></b>便签</button>
       </nav>
     </footer>
+    <section id="memo-editor" aria-label="便签详情" hidden>
+      <div class="memo-toolbar">
+        <button data-memo-back><b data-icon="back"></b>返回</button>
+        <button class="memo-copy" data-copy-draft><b data-icon="copy"></b>一键复制</button>
+      </div>
+      <input id="memo-title" aria-label="标题（可选）" placeholder="标题" autocomplete="off">
+      <div id="memo-info"></div>
+      <textarea id="memo-body" aria-label="便签正文" placeholder="写点什么…"></textarea>
+      <button class="danger" data-delete-memo hidden><b data-icon="trash"></b>删除</button>
+    </section>
     <dialog aria-labelledby="sheet-title">
       <form id="sheet" autocomplete="off"></form>
     </dialog>

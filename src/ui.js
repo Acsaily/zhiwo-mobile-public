@@ -3,6 +3,11 @@ import { activeTaskCount, taskState } from './domain/board.js'
 import { resolveTier } from './domain/tiers.js'
 
 const paths = {
+  back: 'M20 12H4m7-7-7 7 7 7',
+  trash: 'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7',
+  chat: 'M5 4h14q2 0 2 2v10q0 2-2 2h-9l-6 3v-3q-1 0-1-2V6q0-2 2-2ZM8 9h8M8 13h5',
+  copy: 'M9 8h11v13H9zM5 16H4V3h11v1',
+  notes: 'M5 3h14a1 1 0 0 1 1 1v11l-6 6H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM14 21v-6h6M8 8h8M8 12h5',
   chart: 'M4 20V12h3v8zM11 20V4h3v16zM18 20V9h3v11z',
   mic: 'M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0ZM5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-3 0h6',
   repeat: 'M4 11V9a3 3 0 0 1 3-3h13l-3-3m3 3-3 3M20 13v2a3 3 0 0 1-3 3H4l3 3m-3-3 3-3',
@@ -37,6 +42,21 @@ function tag(tier) {
   return `<span class="tag" style="--tone:${tier.color}"><i></i><span>${escapeText(tier.title)}</span></span>`
 }
 
+const fixedBadge = '<span class="fixed-badge">固定日期</span>'
+
+export function overdueBar(tasks, open = false) {
+  if (!tasks.length) return ''
+  const rows = open ? tasks.map(task => `<article>
+    <div class="late-info"><time>${task.scheduledDate}</time>${task.fixed ? fixedBadge : '弹性工单'}</div>
+    <strong>${escapeText(task.title)}</strong>
+    <div class="late-actions">${task.fixed
+      ? `<button data-toggle="${task.id}">已按时完成·记回原日</button><button data-edit="${task.id}">改期</button>`
+      : `<button data-late="today" data-id="${task.id}">顺延到今天</button><button data-late="backlog" data-id="${task.id}">退回待排</button>`}
+      <button class="danger" data-abandon="${task.id}">${task.fixed ? '取消' : '放弃'}</button>
+    </div></article>`).join('') : ''
+  return `<div class="overdue"><button data-overdue aria-expanded="${open}">${icon('clock')}逾期未处理 (${tasks.length})${icon('down')}</button>${rows}</div>`
+}
+
 export function taskRow(task, date, child = false, preview = false) {
   const name = escapeText(task.title)
   const { done, count, reached, streak } = taskState(task, date)
@@ -50,6 +70,7 @@ export function taskRow(task, date, child = false, preview = false) {
     <button class="edit" data-edit="${task.id}" aria-label="调整排期 ${name}">
       <span class="title">${name}</span>
       <span class="meta">
+        ${task.fixed ? fixedBadge : ''}
         ${tag(task.tier)}
         ${child ? `<span>${task.scheduledDate ?? '待排'}</span>` : `<span class="owner">${escapeText(task.lineTitle)}</span>`}
         ${remaining > 1 ? `<span class="badge">${task.scheduledDate.slice(5)} · 还有 ${remaining} 天</span>` : ''}
@@ -120,9 +141,9 @@ function movePicker(view, task) {
 export function scheduleSheet(task, view) {
   const today = view.date
   const quick = [['今天', today], ['明天', shift(today, 1)], ['待排', ''], ['后天', shift(today, 2)], ['下周一', shift(monday(today), 7)]]
-  return `${heading('调整排期')}<p class="subject">${tag(task.tier)}${escapeText(task.title)}</p>
+  return `${heading('调整排期')}<p class="subject">${task.fixed ? fixedBadge : tag(task.tier)}${escapeText(task.title)}</p>
     ${task.recurrence ? '<p class="migration">改期将调整整个周期的起始日，保留已有打卡。</p>' : ''}
-    <div class="quick">${quick.map(([label, date]) => `<button type="button" data-when="${date}" aria-pressed="${date === (task.scheduledDate ?? '')}">${label}</button>`).join('')}
+    <div class="quick">${quick.filter(([, date]) => date || !task.fixed).map(([label, date]) => `<button type="button" data-when="${date}" aria-pressed="${date === (task.scheduledDate ?? '')}">${label}</button>`).join('')}
       <button type="button" data-specific>${icon('calendar')}指定日期</button></div>
     <div class="pick"><input name="date" type="date" aria-label="选指定日期" value="${task.scheduledDate ?? today}"><button type="button" data-book>预约</button></div>
     ${options('slot', ['', ...slots], ['不限', ...slots], task.slot ?? '')}
@@ -137,17 +158,19 @@ function newLineField() {
 export function taskSheet(view, selected, task, editing, locked) {
   const tier = resolveTier(view.tiers, task?.valueTierId ?? view.byId.get(selected)?.tier.id)
   const keepTier = editing?.tier.deletedAt != null && task?.valueTierId === editing.valueTierId
-  const bucket = locked ? 'scheduled' : task?.scheduledDate === undefined ? task?.bucket ?? 'today' : bucketOn(task, view.date)
+  const bucket = locked || (task?.scheduledDate && task.scheduledDate < view.date) ? 'scheduled'
+    : task?.scheduledDate === undefined ? task?.bucket ?? 'today' : bucketOn(task, view.date)
   const rule = task?.recurrence
   const counter = task?.counter
   const days = rule?.weekdays ?? (rule?.kind === 'daily' ? [1, 2, 3, 4, 5, 6, 7] : [2, 4, 6])
   const blocks = [
-    ['value', '价值度', false], ['time', '排期', !!locked || bucket !== 'today'],
+    ['value', '价值度', false], ['time', '排期', !!locked || !!task?.fixed || bucket !== 'today'],
     ['cycle', '周期', !!rule], ['line', '主线', false]
   ]
   const stats = editing?.recurrence && taskState(editing, view.date)
   return `${heading(editing ? '编辑工单' : '新建工单')}
     <div class="writing">${input('一句话写下工单…', task?.title)}<button type="button" data-mic aria-label="语音输入">${icon('mic')}</button></div>
+    ${options('type', ['flexible', 'fixed'], ['弹性工单', '固定日期事件'], task?.fixed ? 'fixed' : 'flexible')}
     ${!editing && !view.active.length ? `<p class="migration">暂无活跃主线，请先为这张工单新建主线。</p>${newLineField()}` : ''}
     <button class="primary">${icon('check')}${editing ? '保存修改' : '立即记下'}</button>
     <div class="blocks">${blocks.map(([key, label, on]) => `<button type="button" data-block="${key}" aria-pressed="${on}">${icon('plus')}${label}</button>`).join('')}</div>
@@ -237,7 +260,7 @@ export function removalSheet(view, item, direction) {
     <button class="danger" type="button" data-cascade>连同${direction ? ` ${lines.length} 条主线和` : ''} ${tasks.length} 条工单一起删除…</button>`
 }
 
-export function syncSheet(tiers, value = false, demo = false, disabled = []) {
+export function backupSheet(tiers, value = false, disabled = []) {
   const top = `${heading('离线设置')}<div class="segments"><button type="button" data-settings="backup" aria-pressed="${!value}">导入与备份</button><button type="button" data-settings="value" aria-pressed="${value}">价值度模块</button></div>`
   if (value) return `${top}${tiers.map(tier => `<div class="tier-row">
     <input type="color" aria-label="档位颜色" value="${tier.color}"><input maxlength="12" aria-label="档位名称" value="${escapeText(tier.title)}">
@@ -248,7 +271,7 @@ export function syncSheet(tiers, value = false, demo = false, disabled = []) {
     ${disabled.length ? '<h3>已停用</h3>' : ''}${disabled.map(tier => `<div class="tier-row">${tag(tier)}
       <button type="button" data-restore-tier="${tier.id}">恢复</button><button type="button" data-merge-tier="${tier.id}">合并历史</button></div>`).join('')}`
   return `${top}
-    <p>默认仅保存在本机。导入会合并记录，保留删除标记。</p>
+    <p>数据仅保存在本机。JSON 备份包含工单、固定日期标记、速记和便签。导入会合并记录，保留删除标记。</p>
     <div class="backups">
       <button type="button" data-export>${icon('download')}导出 JSON</button>
       <button type="button" data-import>${icon('upload')}导入 JSON</button>

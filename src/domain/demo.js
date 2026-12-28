@@ -1,5 +1,6 @@
 import { addLine, addTask, editTask, inboxId, incrementTask, toggleTask } from './board.js'
 import { localDate, matches, shift } from './calendar.js'
+import { blankNotes, convertMessages, saveMemo, sendMessage } from './notes.js'
 import { deltaSince, mergeSnapshots } from './snapshot.js'
 
 export function sampleBoard(now = Date.now()) {
@@ -52,6 +53,32 @@ export function sampleBoard(now = Date.now()) {
     }
   })
   return board
+}
+
+export function sampleDemo(now = Date.now()) {
+  const today = localDate(now)
+  const ago = minutes => now - minutes * 60000
+  let board = sampleBoard(now)
+  const fixedIds = new Set()
+  for (const [id, title, mainlineId, days, fixed] of [
+    ['sample-outline', '整理读书分享提纲', 'learn', -2, false],
+    ['sample-review', '参加原型评审', 'studio', -1, true],
+    ['sample-class', '参加陶艺体验课', 'learn', 0, true]
+  ]) {
+    board = addTask(board, { title, mainlineId, scheduledDate: shift(today, days), fixed }, ago(3600), id)
+    if (fixed) fixedIds.add(id)
+  }
+  let notes = blankNotes()
+  for (const [id, title, text, minutes] of [
+    ['sample-ride', '周末骑行清单', '出发前检查胎压和车灯，带上水壶、雨衣和补胎工具。', 95],
+    ['sample-glaze', '陶艺课灵感', '试做一只浅口杯，外壁留出指痕，内侧刷一层海蓝釉。', 45]
+  ]) {
+    notes = sendMessage(notes, text, ago(minutes), id)
+    notes = convertMessages(notes, new Set([id]), ago(minutes - 1))
+    notes = saveMemo(notes, title, text, notes.memos[0], ago(minutes - 2))
+  }
+  notes = sendMessage(notes, '下次读书分享，从一个最喜欢的片段讲起。', ago(5), 'sample-reading')
+  return { board, fixedIds, notes }
 }
 
 export function simulateMerge() {

@@ -4,6 +4,15 @@ const select = selector => document.querySelector(`#sheet ${selector}`)
 const activeDays = () => [...document.querySelectorAll('#week [aria-pressed=true]')].map(button => Number(button.dataset.day))
 
 export function refreshBuilder() {
+  const backlog = select('[name=bucket][value=backlog]')
+  if (backlog) {
+    backlog.disabled = select('[name=type][value=fixed]').checked
+    if (backlog.disabled && backlog.checked) {
+      select('[name=bucket][value=scheduled]').checked = true
+      select('[name=date]').value = ''
+      select('[name=date]').form.dataset.rescheduled = 'true'
+    }
+  }
   for (const button of document.querySelectorAll('[data-block]')) {
     document.getElementById(button.dataset.block).hidden = button.ariaPressed !== 'true'
   }
@@ -35,6 +44,7 @@ export function readBuilder(sheet, editing) {
   const date = bucket === 'scheduled' ? form.get('date')
     : editing && !sheet.dataset.rescheduled ? editing.scheduledDate : scheduledDate(bucket, today)
   const fields = {
+    fixed: form.get('type') === 'fixed',
     title: select('#title').value, mainlineId: form.get('line'), bucket, scheduledDate: date,
     valueTierId: form.get('tier'), slot: form.get('slot') || null, recurrence: null,
     counter: form.get('target') ? { mode: 'target', target: positiveInteger(form.get('target'), '推进目标') }

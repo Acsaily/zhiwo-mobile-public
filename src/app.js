@@ -4,16 +4,19 @@ import {
   deleteDirection, mergeTier, restoreTier, undoDelete, activity,
   archiveLine, archiveTask, disableTier, editLine, incrementTask, saveTier, taskState, toggleTask, undoMs, undoToggle, workOrders
 } from './domain/board.js'
-import { exportSnapshot, importSnapshot, mergeSnapshots, validateSnapshot } from './domain/snapshot.js'
+import { mergeSnapshots, validateSnapshot } from './domain/snapshot.js'
+import { exportBackup, importBackup, readFixedIds, writeLocal } from './domain/backup.js'
+import { blankNotes, validateNotes } from './domain/notes.js'
+import { createNotesPage } from './notes.js'
 import { bucketOn, dates, filters, localDate, moveMonth, shift } from './domain/calendar.js'
 import { calendarDays } from './domain/insights.js'
 import { parseVoice } from './domain/voice-parser.js'
-import { sampleBoard, simulateMerge } from './domain/demo.js'
-import { directionSheet, directionsSheet, escapeText, heading, icon, lineCard, lineSheet, removalSheet, scheduleSheet, syncSheet, taskRow, taskSheet, voiceSheet, wavePaths } from './ui.js'
+import { simulateMerge } from './domain/demo.js'
+import { backupSheet, directionSheet, directionsSheet, escapeText, heading, icon, lineCard, lineSheet, overdueBar, removalSheet, scheduleSheet, taskRow, taskSheet, voiceSheet, wavePaths } from './ui.js'
 import { calendarPage, statsPage } from './reports.js'
 import { configure, readBuilder, refreshBuilder } from './builder.js'
 import { attachNativeVoice, bindHold, startVoice } from './voice.js'
-import { demoAllowed, initialBoard } from './startup.js'
+import { demoAllowed, initialState } from './startup.js'
 
 const select = selector => document.querySelector(selector)
 attachNativeVoice(window)
@@ -22,6 +25,11 @@ const demo = demoAllowed(native, location.search)
 const storageKey = demo ? 'zhiwo.mobile.demo.v1' : 'zhiwo.mobile.v1'
 const themeKey = `${storageKey}.theme`
 const foldKey = `${storageKey}.folded`
+const metaKey = `${storageKey}.meta`
+const notesKey = `${storageKey}.notes`
+let fixedIds = new Set()
+let notes = blankNotes()
+let overdueOpen = false
 let folded = new Set()
 try { folded = new Set(JSON.parse(localStorage.getItem(foldKey) || '[]')) } catch {}
 function rememberFolds() {
@@ -45,16 +53,23 @@ let farOpen = false
 let focusedTier = null
 let pending
 let calendarScroll = 0
-const titles = { today: '工单', lines: '主线', calendar: '日历', stats: '统计' }
+const titles = { today: '工单', lines: '主线', calendar: '日历', stats: '统计', notes: '便签' }
+const notesPage = createNotesPage({
+  read: () => notes, notify, attempt,
+  write(next) {
+    localStorage.setItem(notesKey, JSON.stringify(next))
+    notes = next
+  }
+})
 const periods = {
   calendar: { mode: 'month', cursor: localDate(Date.now()) },
   stats: { mode: 'week', cursor: localDate(Date.now()) }
 }
 
-function notify(message, undo, keep) {
+function notify(message, undo, keep, keepLabel = '留在今日') {
   clearTimeout(timer)
   toast.textContent = message
-  for (const [label, action] of [['留在今日', keep], ['撤销', undo]]) {
+  for (const [label, action] of [[keepLabel, keep], ['撤销', undo]]) {
     if (!action) continue
     const button = document.createElement('button')
     button.textContent = label
@@ -96,22 +111,24 @@ function theme(value) {
 }
 
 function render() {
-  view = boardView(board)
+  view = boardView(board, localDate(Date.now()), fixedIds)
   for (const dir of board.directions) if (dir.deletedAt != null && folded.delete(dir.id)) rememberFolds()
   const today = page === 'today'
+  const enteringNotes = select('#notes').hidden
   const title = titles[page]
   document.title = `知我手机版 · ${title}`
   select('h1').textContent = title
   for (const section of document.querySelectorAll('main > section')) {
     section.hidden = section.id !== page
-    if (section.hidden && section.id !== 'today') section.replaceChildren()
+    if (section.hidden && !['today', 'notes'].includes(section.id)) section.replaceChildren()
   }
   if (!today) select('#tasks').replaceChildren()
   for (const button of document.querySelectorAll('[data-page]')) {
     button.setAttribute('aria-current', button.dataset.page === page ? 'page' : 'false')
   }
   select('#create').toggleAttribute('data-voice', today)
-  select('#create').hidden = !!periods[page]
+  select('#create').hidden = !!periods[page] || page === 'notes'
+  if (page === 'notes') return notesPage.render(enteringNotes)
   select('#create').innerHTML = icon('plus') + (today ? `新建工单<span>${icon('mic')}短按打字 · 长按说话</span>` : '新建主线')
   if (page === 'lines') {
     const active = view.active
@@ -152,20 +169,26 @@ function render() {
     `<button data-filter="${key}" aria-pressed="${filter === key}">${dates[index]}<small>${workOrders(view, key).length}</small></button>`).join('')
   const row = task => taskRow(task, filter === 'tomorrow' ? shift(view.date, 1) : view.date, false, filter === 'tomorrow')
   const far = workOrders(view, 'scheduled').sort((first, second) => first.scheduledDate.localeCompare(second.scheduledDate))
-  select('#tasks').innerHTML = workOrders(view, filter).map(row).join('') || `<div class="empty">${icon('folder')}暂无工单</div>`
+  const late = filter === 'today' ? overdueBar(view.overdue, overdueOpen) : ''
+  const orders = workOrders(view, filter).map(row).join('')
+  select('#tasks').innerHTML = late + (orders || `<div class="empty">${icon('folder')}${late ? '今天暂无其他工单' : '暂无工单'}</div>`)
   if (filter === 'backlog' && far.length) {
     select('#tasks').insertAdjacentHTML('beforeend', `<details ${farOpen ? 'open' : ''}><summary>已预约远期（${far.length} 项）</summary>${far.map(row).join('')}</details>`)
     select('#tasks details').ontoggle = event => { farOpen = event.target.open }
   }
 }
 
-function save(next) {
+function save(next, extras = {}) {
   const current = localStorage.getItem(storageKey)
   const merged = current ? mergeSnapshots(next, JSON.parse(current)) : validateSnapshot(next)
   const serialized = JSON.stringify(merged)
-  if (serialized !== current) {
-    localStorage.setItem(storageKey, serialized)
-  }
+  const entries = []
+  if (extras.fixedIds) entries.push([metaKey, JSON.stringify({ fixedIds: [...extras.fixedIds] })])
+  if (extras.notes) entries.push([notesKey, JSON.stringify(extras.notes)])
+  entries.push([storageKey, serialized])
+  writeLocal(localStorage, entries)
+  fixedIds = extras.fixedIds ?? fixedIds
+  notes = extras.notes ?? notes
   board = merged
   render()
 }
@@ -205,7 +228,7 @@ function toggle(id, push = false) {
   const before = view.tasks.find(task => task.id === id)
   if (page === 'today' && filter === 'tomorrow' && before.recurrence) throw new Error('明日周期仅可预览或调整排期')
   const started = Date.now()
-  const next = (push ? incrementTask : toggleTask)(board, id, started)
+  const next = push ? incrementTask(board, id, started, undefined, before.fixed) : toggleTask(board, id, started, before.fixed)
   const changed = next.tasks.find(task => task.id === id)
   save(next)
   const state = taskState(changed, view.date)
@@ -213,7 +236,11 @@ function toggle(id, push = false) {
   if (before.recurrence) message = state.done ? '今日已打卡' : '已取消打卡'
   if (push) message = before.recurrence ? (state.done ? '今日已达标，已打卡' : `今日已推进 ${state.count} 次`)
     : `已推进 +1，已回待排${state.reached ? '，达标可结项' : ''}`
-  notify(message, () => save(undoToggle(board, before, changed.updatedAt, started, Date.now(), changed)), push && !before.recurrence && (() => {
+  if (before.fixed && !before.recurrence) {
+    if (push) message = '已推进 +1，保留固定日期'
+    else if (state.done && before.scheduledDate < view.date) message = `已记回 ${before.scheduledDate}`
+  }
+  notify(message, () => save(undoToggle(board, before, changed.updatedAt, started, Date.now(), changed)), push && !before.recurrence && !before.fixed && (() => {
     if (view.tasks.find(task => task.id === id)?.updatedAt !== changed.updatedAt || Date.now() - started >= undoMs) throw new Error('已超时或工单已变更')
     filter = 'today'
     save(editTask(board, id, { bucket: 'today' }))
@@ -227,6 +254,7 @@ function withNewLine() {
 
 function saveTask(fields) {
   if (editing) checkVersion()
+  fields.fixed ??= editing?.fixed ?? false
   let source = board
   if (!editing && !fields.mainlineId && dialog.open && sheet.elements.newLine) {
     source = withNewLine()
@@ -234,13 +262,16 @@ function saveTask(fields) {
   }
   const next = editing ? editTask(source, editing.id, fields) : addTask(source, fields)
   const task = editing ? next.tasks.find(row => row.id === editing.id) : next.tasks[0]
+  const ids = new Set(fixedIds)
+  if (fields.fixed) ids.add(task.id)
+  else ids.delete(task.id)
   if (page === 'today') {
     const bucket = bucketOn(task, view.date)
     filter = bucket === 'scheduled' ? 'backlog' : bucket
     farOpen = bucket === 'scheduled'
   }
   if (page === 'lines' && fields.mainlineId) expanded = fields.mainlineId
-  save(next)
+  save(next, { fixedIds: ids })
   if (page === 'calendar' && editing) window.scrollTo(0, calendarScroll)
   if (!editing && page === 'today') window.scrollTo(0, 0)
 }
@@ -414,14 +445,14 @@ function checkPreview() {
   }
 }
 
-function removeOne(collection, id) {
+function removeOne(collection, id, message) {
   const started = Date.now()
   const task = collection === 'tasks'
   const next = task ? deleteTask(board, id, started) : deleteLine(board, id, started)
   const version = next[collection].find(row => row.id === id).updatedAt
   save(next)
   dialog.close()
-  notify(task ? '已删除工单' : '已删除空主线', () => {
+  notify(message ?? (task ? '已删除工单' : '已删除空主线'), () => {
     const current = localStorage.getItem(storageKey)
     const latest = current ? mergeSnapshots(board, JSON.parse(current)) : board
     save(undoDelete(latest, collection, id, version, started))
@@ -472,14 +503,15 @@ function showMerge(id) {
 }
 
 function download() {
+  const text = exportBackup(board, fixedIds, notes)
   if (native) {
-    window.Capacitor.Plugins.LocalFile.save({ text: exportSnapshot(board) })
+    window.Capacitor.Plugins.LocalFile.save({ text })
       .then(() => notify('JSON 已保存')).catch(() => showError('未保存，请检查文件位置或可用空间'))
     return
   }
   const link = document.createElement('a')
   link.download = 'zhiwo-mobile.json'
-  link.href = URL.createObjectURL(new Blob([exportSnapshot(board)], { type: 'application/json' }))
+  link.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
   link.click()
   setTimeout(() => URL.revokeObjectURL(link.href), 1000)
 }
@@ -487,26 +519,27 @@ function download() {
 function demonstrate() {
   const { up, down, conflicts, left, right } = simulateMerge()
   if (JSON.stringify(left) !== JSON.stringify(right)) throw new Error('演练未收敛')
-  select('#receipt').textContent = `上行推送 ${up} 条 / 下行拉取 ${down} 条 / ${conflicts} 冲突覆盖。两端一致，已收到「探索」方向和「调研」主线，桌面收到随记推进 +1。`
+  select('#receipt').textContent = `两份样例分别有 ${up} 条和 ${down} 条变更，处理了 ${conflicts} 条冲突。合并结果一致。`
 }
 
 function click(button) {
   const data = button.dataset
+  if (page === 'notes' && button.closest('#notes, #caption, #memo-editor')) return notesPage.click(data)
   if (button.id === 'theme') {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'
     localStorage.setItem(themeKey, next)
     theme(next)
   } else if (button.id === 'backup' || data.settings) {
-    openSheet(syncSheet(view.tiers, data.settings === 'value', demo, view.disabled), 'backup')
+    openSheet(backupSheet(view.tiers, data.settings === 'value', view.disabled), 'backup')
   } else if (data.mergeTier) showMerge(data.mergeTier)
   else if ('confirmMerge' in data || data.restoreTier) {
     if (!data.restoreTier) checkPreview()
     save(data.restoreTier ? restoreTier(board, data.restoreTier) : mergeTier(board, pending.item.id, sheet.elements.mergeTarget.value))
-    openSheet(syncSheet(view.tiers, true, demo, view.disabled), 'backup')
+    openSheet(backupSheet(view.tiers, true, view.disabled), 'backup')
   } else if ('saveTier' in data || data.disable) {
     const [color, title] = button.parentElement.querySelectorAll('input')
     save(data.disable ? disableTier(board, data.disable) : saveTier(board, title.value, color.value, Date.now(), data.saveTier || undefined))
-    openSheet(syncSheet(view.tiers, true, demo, view.disabled), 'backup')
+    openSheet(backupSheet(view.tiers, true, view.disabled), 'backup')
   } else if ('directions' in data) manageDirections()
   else if ('directionEdit' in data) {
     directionDraft = view.directions.find(row => row.id === data.directionEdit)
@@ -524,12 +557,25 @@ function click(button) {
     }
   } else if (data.page) {
     toast.hidden = true
+    if (page === 'notes') notesPage.leave()
+    overdueOpen = false
     page = data.page
     render()
     window.scrollTo(0, 0)
   } else if (data.filter) {
+    overdueOpen = false
     filter = data.filter
     render()
+  } else if ('overdue' in data) {
+    overdueOpen = !overdueOpen
+    render()
+  } else if (data.late || data.abandon) {
+    const task = view.overdue.find(row => row.id === (data.id || data.abandon))
+    if (!task) throw new Error('工单已变更')
+    if (data.abandon) return removeOne('tasks', task.id, task.fixed ? '已取消事件' : '已放弃工单')
+    if (task.fixed) throw new Error('请为固定日期事件改期')
+    save(editTask(board, task.id, { bucket: data.late }))
+    notify(data.late === 'today' ? '已顺延到今天' : '已退回待排')
   } else if (data.mode || data.step || data.date || 'reset' in data) {
     const period = periods[page]
     if (data.mode) {
@@ -639,6 +685,10 @@ sheet.onsubmit = event => {
   attempt(submit)
 }
 sheet.onchange = async event => {
+  if (event.target.name === 'type') {
+    if (event.target.value === 'fixed') select('[data-block=time]').ariaPressed = 'true'
+    refreshBuilder()
+  }
   if (event.target.name === 'bucket' || event.target.name === 'date') {
     sheet.dataset.rescheduled = 'true'
     if (event.target.name === 'bucket') refreshBuilder()
@@ -651,9 +701,10 @@ sheet.onchange = async event => {
   if (!file) return
   const picker = event.target
   try {
-    const next = importSnapshot(board, await file.text())
+    const text = await file.text()
     if (!picker.isConnected || !dialog.open) return
-    save(next)
+    const next = importBackup(board, text, fixedIds, notes)
+    save(next.board, next)
     dialog.close()
     notify('已增量合并到本地')
   } catch {
@@ -678,6 +729,7 @@ document.addEventListener('keydown', event => {
 function refreshDay() {
   const today = localDate(Date.now())
   if (view && view.date !== today) {
+    overdueOpen = false
     for (const period of Object.values(periods)) if (period.cursor === view.date) period.cursor = today
     render()
   }
@@ -686,6 +738,11 @@ document.addEventListener('visibilitychange', refreshDay)
 setInterval(refreshDay, 15000)
 window.addEventListener('storage', event => {
   if (event.key === themeKey) theme(event.newValue)
+  if (event.key === metaKey || event.key === notesKey) attempt(() => {
+    if (event.key === metaKey) fixedIds = event.newValue ? readFixedIds(JSON.parse(event.newValue)) : new Set()
+    else notes = event.newValue ? validateNotes(JSON.parse(event.newValue)) : blankNotes()
+    render()
+  })
   if (event.key === storageKey && event.newValue) attempt(() => {
     const next = mergeSnapshots(board, JSON.parse(event.newValue))
     if (JSON.stringify(next) !== event.newValue) save(next)
@@ -701,11 +758,18 @@ select('.wave g').innerHTML = wavePaths()
 try {
   theme(localStorage.getItem(themeKey))
   const stored = localStorage.getItem(storageKey)
-  board = initialBoard({ stored, native, demo })
+  const state = initialState({ stored, native, demo, meta: localStorage.getItem(metaKey), savedNotes: localStorage.getItem(notesKey) })
+  board = state.board
+  fixedIds = state.fixedIds
+  notes = state.notes
   if (stored) render()
-  else save(board)
+  else save(board, demo ? state : {})
 } catch {
   select('main').textContent = '本地数据暂时无法读取，未覆盖原存档。请检查浏览器存储权限与可用空间。'
   select('footer').hidden = true
   select('#backup').disabled = true
+}
+
+if (!native && 'serviceWorker' in navigator && ['localhost', '127.0.0.1'].includes(location.hostname)) {
+  navigator.serviceWorker.register('./sw.js').catch(() => notify('本机预览缓存不可用'))
 }

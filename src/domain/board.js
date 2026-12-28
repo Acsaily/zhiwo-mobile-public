@@ -158,6 +158,7 @@ function taskFields(board, fields, now, current = {}) {
   if (!buckets.includes(bucket)) throw new Error('请选择日期')
   const date = 'scheduledDate' in fields ? fields.scheduledDate
     : current.id && !fields.bucket ? current.scheduledDate : scheduledDate(bucket, today)
+  if (fields.fixed && (!date || bucket === 'backlog')) throw new Error('固定日期事件必须选择具体日期')
   if (date !== null && !dateOnly(date)) throw new Error('请选择有效日期')
   const valueTierId = fields.valueTierId ?? current.valueTierId ?? line?.valueTierId
   const result = { mainlineId, scheduledDate: date, bucket: current.id && date === current.scheduledDate ? current.bucket : bucketOn({ scheduledDate: date }, today),
@@ -261,14 +262,25 @@ export function archiveTask(board, id, now = Date.now()) {
   })
 }
 
-export function toggleTask(board, id, now = Date.now()) {
+export function isOverdue(task, today) {
+  return live(task) && !task.done && task.archivedAt == null && !task.recurrence
+    && !!task.scheduledDate && task.scheduledDate < today
+}
+
+export function toggleTask(board, id, now = Date.now(), fixed = false) {
   return revise(board, 'tasks', id, now, (task, time) => {
     const date = localDate(now)
-    if (!task.recurrence) return {
-      done: !task.done, doneAt: task.done ? null : time,
-      completions: task.done
-        ? task.completions.map(log => live(log) && log.date === localDate(millis(task.doneAt)) ? { ...log, updatedAt: time, deletedAt: time } : log)
-        : [...task.completions, eventOn(date, time)]
+    if (!task.recurrence) {
+      if (!task.done) {
+        const day = fixed && isOverdue(task, date) ? task.scheduledDate : date
+        return { done: true, doneAt: time, completions: [...task.completions, eventOn(day, time)] }
+      }
+      const doneAt = millis(task.doneAt)
+      const completion = task.completions.find(log => live(log) && millis(log.updatedAt) === doneAt)
+        ?? task.completions.find(log => live(log) && millis(log.updatedAt) > doneAt)
+      const day = completion?.date ?? localDate(doneAt)
+      return { done: false, doneAt: null, completions: task.completions.map(log =>
+        live(log) && log.date === day ? { ...log, updatedAt: time, deletedAt: time } : log) }
     }
     if (!dueOn(task, date)) throw new Error('仅可在当期打卡')
     const state = taskState(task, date)
@@ -280,7 +292,7 @@ export function toggleTask(board, id, now = Date.now()) {
   })
 }
 
-export function incrementTask(board, id, now = Date.now(), logId = crypto.randomUUID()) {
+export function incrementTask(board, id, now = Date.now(), logId = crypto.randomUUID(), fixed = false) {
   return revise(board, 'tasks', id, now, (task, time) => {
     const date = localDate(now)
     const state = taskState(task, date)
@@ -291,8 +303,8 @@ export function incrementTask(board, id, now = Date.now(), logId = crypto.random
     const progressLogs = [...task.progressLogs, log]
     const changes = { progressLogs, progressCount: state.total + 1 }
     if (task.counter) changes.counter = counterWithLogs(task.counter, progressLogs)
-    if (!task.recurrence) Object.assign(changes, { bucket: 'backlog', scheduledDate: null })
-    else if (state.count + 1 === task.counter?.target) {
+    if (!task.recurrence && !fixed) Object.assign(changes, { bucket: 'backlog', scheduledDate: null })
+    if (task.recurrence && state.count + 1 === task.counter?.target) {
       changes.completions = [...task.completions, eventOn(date, time)]
     }
     return changes
@@ -352,7 +364,7 @@ export function progress(tasks, date = localDate(Date.now())) {
   return { done, total: active.length, percent: active.length ? Math.round(100 * done / active.length) : 0 }
 }
 
-export function boardView(board, date = localDate(Date.now())) {
+export function boardView(board, date = localDate(Date.now()), fixedIds = new Set()) {
   const tiers = activeTiers(board)
   const lines = orderedLines(board)
   const disabled = (board.valueTiers ?? []).filter(row => !live(row))
@@ -364,7 +376,7 @@ export function boardView(board, date = localDate(Date.now())) {
     const line = byId.get(task.mainlineId) ?? unassigned
     line.recent = Math.max(line.recent, millis(task.updatedAt))
     if (!live(task)) continue
-    const item = { ...task, bucket: bucketOn(task, date), tier: resolveTier(history, task.valueTierId), lineTitle: line.title }
+    const item = { ...task, fixed: fixedIds.has(task.id), bucket: bucketOn(task, date), tier: resolveTier(history, task.valueTierId), lineTitle: line.title }
     tasks.push(item)
     line.tasks.push(item)
   }
@@ -377,7 +389,8 @@ export function boardView(board, date = localDate(Date.now())) {
   groups.set(null, { id: null, title: '未归类方向', color: '#8297b5', lines: [] })
   for (const line of byId.values()) (groups.get(line.directionId) ?? groups.get(null)).lines.push(line)
   const active = [...byId.values()].filter(row => row.archivedAt == null)
-  return { tasks, byId, lines: [...byId.values()], active, unassigned: unassigned.tasks, date, tiers, disabled, directions, groups: [...groups.values()] }
+  const overdue = tasks.filter(task => isOverdue(task, date)).sort((first, second) => first.scheduledDate.localeCompare(second.scheduledDate))
+  return { tasks, overdue, byId, lines: [...byId.values()], active, unassigned: unassigned.tasks, date, tiers, disabled, directions, groups: [...groups.values()] }
 }
 
 export function workOrders(view, filter) {
@@ -387,6 +400,6 @@ export function workOrders(view, filter) {
     if (task.recurrence && ['today', 'tomorrow'].includes(filter)) {
       return dueOn(task, date)
     }
-    return task.bucket === filter
+    return task.bucket === filter && !isOverdue(task, view.date)
   })
 }
